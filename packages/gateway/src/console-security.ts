@@ -1,9 +1,9 @@
 import {
   type AccountsRepository,
   describeVerification,
-  domainOf,
   MIN_AUDIT_DAYS,
   type SsoConnection,
+  SsoDomainConflictError,
   SSO_REQUEST_TTL_MS,
 } from "@costgrid/db";
 import { hashPassword } from "@costgrid/core";
@@ -304,7 +304,7 @@ export function registerSecurity(app: FastifyInstance, deps: SecurityDeps): void
       return publicView(saved);
     } catch (error) {
       return reply
-        .code(400)
+        .code(error instanceof SsoDomainConflictError ? 409 : 400)
         .send({ error: error instanceof Error ? error.message : "could not save" });
     }
   });
@@ -343,12 +343,18 @@ export function registerSecurity(app: FastifyInstance, deps: SecurityDeps): void
     const body = request.body as Record<string, unknown> | undefined;
     const email = typeof body?.["email"] === "string" ? body["email"].trim().toLowerCase() : "";
 
-    const connection = email === "" ? undefined : sso.forEmail(email);
-    if (!connection) {
+    const target = email === "" ? { kind: "none" as const } : sso.resolveForSignIn(email);
+    if (target.kind === "ambiguous") {
+      return reply.code(409).send({
+        error: "single sign-on for that address is not uniquely configured",
+      });
+    }
+    if (target.kind !== "connection") {
       return reply.code(404).send({
         error: "that address is not set up for single sign-on",
       });
     }
+    const connection = target.connection;
 
     const state = randomToken();
     const nonce = randomToken();
@@ -488,19 +494,24 @@ export function registerSecurity(app: FastifyInstance, deps: SecurityDeps): void
   /**
    * Whether an address must use single sign-on.
    *
-   * The sign-in page asks this before showing a password field, so someone at
-   * an organisation that has enforced SSO is not offered a box that will
-   * refuse them. It reveals only what that person's own employer has already
-   * decided, for an address they have just typed.
+   * The sign-in page asks this before showing a password field. For an address
+   * that already has an account, required means that person is a member of an
+   * organisation that enforces it. For an address with no account yet, it
+   * means the one connection covering the domain enforces it.
    */
   app.post("/console/sso/lookup", async (request: ConsoleRequest) => {
     const body = request.body as Record<string, unknown> | undefined;
     const email = typeof body?.["email"] === "string" ? body["email"].trim().toLowerCase() : "";
-    const connection = domainOf(email) === undefined ? undefined : sso.forEmail(email);
+    const target = sso.resolveForSignIn(email);
+    if (target.kind !== "connection") return { available: false, required: false };
 
-    return {
-      available: connection !== undefined,
-      required: connection?.enforced === true,
-    };
+    // An address with no account yet is told what that one connection requires,
+    // so the sign-in page can offer it before the first provision. An address
+    // that already has an account is told only when that person is a member of
+    // the organisation that enforces it.
+    const required = accounts.findUserByEmail(email)
+      ? sso.blocksPasswordLogin(email)
+      : target.connection.enforced;
+    return { available: true, required };
   });
 }
