@@ -18,6 +18,12 @@ import type { Db } from "./database.js";
  * domain list, an organisation configuring a connection against a shared
  * issuer would admit that issuer's entire population. The list is what turns
  * "this token is genuine" into "this person is ours".
+ *
+ * A domain sits on one connection. Two organisations listing the same one
+ * would make a sign-in a guess about which was meant, and a public mailbox
+ * provider is not a domain an organisation can own. An existing account is
+ * signed in only when it is already a member: the domain list is not an
+ * invitation into the organisation.
  */
 
 export interface SsoConnection {
@@ -32,7 +38,7 @@ export interface SsoConnection {
   readonly emailDomains: readonly string[];
   /** Give a matching address an account on first sign-in. */
   readonly autoProvision: boolean;
-  /** Refuse password login for addresses in `emailDomains`. */
+  /** Refuse password login for members whose address is in `emailDomains`. */
   readonly enforced: boolean;
   readonly enabled: boolean;
   readonly updatedAt: number;
@@ -114,6 +120,86 @@ export function domainOf(email: string): string | undefined {
   return email.slice(at + 1).trim().toLowerCase();
 }
 
+/**
+ * Mailbox providers a person can open an account on without owning the domain.
+ *
+ * This is the only list. A domain is refused when it is one of these, a name
+ * under one of these, or any gmx domain (gmx.com, gmx.net, gmx.de, gmx.co.uk).
+ * Add a provider here when it offers mailboxes on a domain it owns itself.
+ */
+const CONSUMER_EMAIL_DOMAINS: readonly string[] = [
+  "aol.com",
+  "fastmail.com",
+  "gmail.com",
+  "googlemail.com",
+  "hey.com",
+  "hotmail.co.uk",
+  "hotmail.com",
+  "hotmail.de",
+  "hotmail.fr",
+  "icloud.com",
+  "live.co.uk",
+  "live.com",
+  "live.de",
+  "live.fr",
+  "mac.com",
+  "mail.com",
+  "me.com",
+  "msn.com",
+  "outlook.co.uk",
+  "outlook.com",
+  "outlook.de",
+  "outlook.fr",
+  "pm.me",
+  "proton.me",
+  "protonmail.ch",
+  "protonmail.com",
+  "rocketmail.com",
+  "tuta.com",
+  "tutanota.com",
+  "yahoo.co.jp",
+  "yahoo.co.uk",
+  "yahoo.com",
+  "yahoo.de",
+  "yahoo.fr",
+  "ymail.com",
+];
+
+const CONSUMER_EMAIL_DOMAIN_SET = new Set(CONSUMER_EMAIL_DOMAINS);
+
+/** True when an organisation cannot own this domain. */
+export function isConsumerEmailDomain(domain: string): boolean {
+  const normalised = domain.trim().toLowerCase().replace(/^@/, "");
+  if (CONSUMER_EMAIL_DOMAIN_SET.has(normalised)) return true;
+  for (const listed of CONSUMER_EMAIL_DOMAINS) {
+    if (normalised.endsWith(`.${listed}`)) return true;
+  }
+  const labels = normalised.split(".");
+  return labels.some((label, index) => label === "gmx" && index < labels.length - 1);
+}
+
+/** Another organisation's connection already covers one of these domains. */
+export class SsoDomainConflictError extends Error {
+  readonly domains: readonly string[];
+
+  constructor(domains: readonly string[]) {
+    const listed = [...domains].sort();
+    super(
+      listed.length === 1
+        ? `${listed[0]} is already used by another organisation's single sign-on`
+        : `these domains are already used by another organisation's single sign-on: ${listed.join(", ")}`,
+    );
+    this.name = "SsoDomainConflictError";
+    this.domains = listed;
+  }
+}
+
+/** Which connection, if any, may start a sign-in for an address. */
+export type SsoSignInTarget =
+  | { readonly kind: "none" }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "connection"; readonly connection: SsoConnection };
+
 function normaliseDomains(domains: readonly string[]): string {
   const cleaned = domains
     .map((d) => d.trim().toLowerCase().replace(/^@/, ""))
@@ -124,6 +210,11 @@ function normaliseDomains(domains: readonly string[]): string {
     if (domain.includes(",")) throw new RangeError("a domain may not contain a comma");
     if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
       throw new RangeError(`not a valid email domain: ${domain}`);
+    }
+    if (isConsumerEmailDomain(domain)) {
+      throw new RangeError(
+        `${domain} is a public email provider and cannot be used for single sign-on`,
+      );
     }
   }
   if (cleaned.length === 0) throw new RangeError("at least one email domain is required");
@@ -170,46 +261,66 @@ export class SsoRepository {
 
     const encrypted = encryptSecret(input.clientSecret, this.#masterKey);
     const hint = maskSecret(input.clientSecret);
+    const listed = domains.split(",");
 
-    this.#db
-      .prepare(
-        `INSERT INTO sso_connections
-           (tenant_id, issuer, client_id, encrypted_secret, secret_hint,
-            authorize_url, token_url, jwks_url, email_domains,
-            auto_provision, enforced, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id) DO UPDATE SET
-           issuer           = excluded.issuer,
-           client_id        = excluded.client_id,
-           encrypted_secret = excluded.encrypted_secret,
-           secret_hint      = excluded.secret_hint,
-           authorize_url    = excluded.authorize_url,
-           token_url        = excluded.token_url,
-           jwks_url         = excluded.jwks_url,
-           email_domains    = excluded.email_domains,
-           auto_provision   = excluded.auto_provision,
-           enforced         = excluded.enforced,
-           enabled          = excluded.enabled,
-           updated_at       = excluded.updated_at`,
-      )
-      .run(
-        tenantId,
-        input.issuer,
-        input.clientId,
-        encrypted,
-        hint,
-        input.authorizeUrl,
-        input.tokenUrl,
-        input.jwksUrl,
-        domains,
-        input.autoProvision === false ? 0 : 1,
-        input.enforced === true ? 1 : 0,
-        input.enabled === false ? 0 : 1,
-        now,
-        now,
-      );
+    // Checked in the same write as the save. Two owners saving the same new
+    // domain at once must not both succeed, and a domain this organisation
+    // already covers is not a conflict with itself.
+    this.#db.transaction(() => {
+      const taken = this.#domainsCoveredElsewhere(tenantId, listed);
+      if (taken.length > 0) throw new SsoDomainConflictError(taken);
+
+      this.#db
+        .prepare(
+          `INSERT INTO sso_connections
+             (tenant_id, issuer, client_id, encrypted_secret, secret_hint,
+              authorize_url, token_url, jwks_url, email_domains,
+              auto_provision, enforced, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tenant_id) DO UPDATE SET
+             issuer           = excluded.issuer,
+             client_id        = excluded.client_id,
+             encrypted_secret = excluded.encrypted_secret,
+             secret_hint      = excluded.secret_hint,
+             authorize_url    = excluded.authorize_url,
+             token_url        = excluded.token_url,
+             jwks_url         = excluded.jwks_url,
+             email_domains    = excluded.email_domains,
+             auto_provision   = excluded.auto_provision,
+             enforced         = excluded.enforced,
+             enabled          = excluded.enabled,
+             updated_at       = excluded.updated_at`,
+        )
+        .run(
+          tenantId,
+          input.issuer,
+          input.clientId,
+          encrypted,
+          hint,
+          input.authorizeUrl,
+          input.tokenUrl,
+          input.jwksUrl,
+          domains,
+          input.autoProvision === false ? 0 : 1,
+          input.enforced === true ? 1 : 0,
+          input.enabled === false ? 0 : 1,
+          now,
+          now,
+        );
+    })();
 
     return this.get(tenantId)!;
+  }
+
+  /** Domains in `domains` that some other connection already lists. */
+  #domainsCoveredElsewhere(tenantId: string, domains: readonly string[]): string[] {
+    const query = this.#db.prepare(
+      `SELECT 1 FROM sso_connections
+       WHERE tenant_id != ?
+         AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%')
+       LIMIT 1`,
+    );
+    return domains.filter((domain) => query.get(tenantId, domain) !== undefined);
   }
 
   delete(tenantId: string): void {
@@ -225,24 +336,98 @@ export class SsoRepository {
   }
 
   /**
-   * The enabled connection governing an address, if any.
+   * Every enabled connection that lists this address's domain.
    *
-   * Used two ways: to offer single sign-on to someone typing a work address,
-   * and to refuse a password to someone whose organisation has enforced it.
+   * Order is not significant. Callers must not treat the first row as the
+   * answer: that used to be whichever tenant id sorted lowest.
    */
-  forEmail(email: string): SsoConnection | undefined {
+  connectionsForEmail(email: string): SsoConnection[] {
     const domain = domainOf(email);
-    if (domain === undefined) return undefined;
+    if (domain === undefined) return [];
 
-    const row = this.#db
+    const rows = this.#db
       .prepare(
         `${SELECT_CONNECTION}
          WHERE enabled = 1
-           AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%')
-         ORDER BY tenant_id LIMIT 1`,
+           AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%')`,
       )
-      .get(domain) as ConnectionRow | undefined;
-    return row ? toConnection(row) : undefined;
+      .all(domain) as ConnectionRow[];
+    return rows.map(toConnection);
+  }
+
+  /**
+   * The enabled connection for an address, when there is exactly one.
+   *
+   * More than one is not a choice this method will make.
+   */
+  forEmail(email: string): SsoConnection | undefined {
+    const matches = this.connectionsForEmail(email);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  /**
+   * The connection a sign-in for this address should use.
+   *
+   * One covering connection is that connection. Several is settled only when
+   * the address already belongs to a member of exactly one of them. Otherwise
+   * there is no safe choice: guessing would send the person to whichever
+   * organisation happened to sort first.
+   */
+  resolveForSignIn(email: string): SsoSignInTarget {
+    const matches = this.connectionsForEmail(email);
+    if (matches.length === 0) return { kind: "none" };
+    if (matches.length === 1) {
+      const only = matches[0];
+      return only ? { kind: "connection", connection: only } : { kind: "none" };
+    }
+    const chosen = this.#soleMemberConnection(email, matches);
+    return chosen ? { kind: "connection", connection: chosen } : { kind: "ambiguous" };
+  }
+
+  /**
+   * Whether a password login for this address must be refused.
+   *
+   * True only when the person is already a member of an organisation whose
+   * enabled connection covers their domain and has enforcement on. An address
+   * with no account, or an account in a different organisation, is not blocked
+   * by a connection that merely lists the domain.
+   */
+  blocksPasswordLogin(email: string): boolean {
+    const domain = domainOf(email);
+    if (domain === undefined) return false;
+    const row = this.#db
+      .prepare(
+        `SELECT 1
+         FROM users u
+         JOIN memberships m ON m.user_id = u.id
+         JOIN sso_connections c ON c.tenant_id = m.tenant_id
+         WHERE u.email = ?
+           AND c.enabled = 1
+           AND c.enforced = 1
+           AND (',' || c.email_domains || ',') LIKE ('%,' || ? || ',%')
+         LIMIT 1`,
+      )
+      .get(email.trim().toLowerCase(), domain);
+    return row !== undefined;
+  }
+
+  /** The one connection in `matches` whose organisation this person belongs to. */
+  #soleMemberConnection(email: string, matches: readonly SsoConnection[]): SsoConnection | undefined {
+    const placeholders = matches.map(() => "?").join(", ");
+    const rows = this.#db
+      .prepare(
+        `SELECT m.tenant_id AS tenantId
+         FROM users u
+         JOIN memberships m ON m.user_id = u.id
+         WHERE u.email = ?
+           AND m.tenant_id IN (${placeholders})`,
+      )
+      .all(email.trim().toLowerCase(), ...matches.map((connection) => connection.tenantId)) as {
+      tenantId: string;
+    }[];
+    if (rows.length !== 1) return undefined;
+    const tenantId = rows[0]?.tenantId;
+    return matches.find((connection) => connection.tenantId === tenantId);
   }
 
   // ------------------------------------------------------- in-flight state
@@ -313,8 +498,12 @@ export class SsoRepository {
   }
 
   /**
-   * Find or create the account behind a verified identity, and put them in the
-   * organisation.
+   * Find or create the account behind a verified identity.
+   *
+   * An account that already exists is signed in only when it is already a
+   * member. The domain match is not enough to join them to this organisation:
+   * the address may belong to a different one. A new address is created only
+   * when this connection provisions accounts.
    *
    * The password hash of a provisioned account is a random value that has
    * never existed anywhere else, so a password login against it cannot
@@ -339,15 +528,12 @@ export class SsoRepository {
         .get(email) as { id: string } | undefined;
 
       if (existing) {
-        // An existing member signing in through a new route is not a new
-        // member. Their role is whatever it already was.
-        this.#db
-          .prepare(
-            `INSERT INTO memberships (user_id, tenant_id, role, created_at)
-             VALUES (?, ?, 'member', ?)
-             ON CONFLICT (user_id, tenant_id) DO NOTHING`,
-          )
-          .run(existing.id, connection.tenantId, now);
+        const member = this.#db
+          .prepare("SELECT 1 FROM memberships WHERE user_id = ? AND tenant_id = ?")
+          .get(existing.id, connection.tenantId);
+        if (member === undefined) {
+          throw new RangeError("that account is not a member of this organisation");
+        }
         this.#db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").run(now, existing.id);
         return { userId: existing.id, created: false };
       }

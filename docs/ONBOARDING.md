@@ -328,7 +328,7 @@ command from a person, and that command records itself.
 **Can we use our company login instead of passwords?**
 Yes, if you are on the hosted version. It speaks OpenID Connect, which covers
 Microsoft Entra ID, Okta, Google Workspace and Ping. An owner sets it up in the
-console, and once it is enforced a password will not get anybody in, including
+console, and once it is enforced a password will not get a member in, including
 somebody who knows the right one. Self-hosted deployments have no accounts at
 all, so there is nothing to sign in to.
 

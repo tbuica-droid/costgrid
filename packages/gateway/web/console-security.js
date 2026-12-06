@@ -25,8 +25,8 @@ export function ssoSection(sso) {
          <p class="kpi-sub">Covers ${escapeHtml(c.emailDomains.join(", "))}.
            ${
              c.enforced
-               ? "Anyone with one of those addresses must use company sign-in. A CostGrid password will not let them in, even the right one."
-               : "People with one of those addresses can use company sign-in, and can still use a password."
+               ? "Members of this organisation with one of those addresses must use company sign-in. A CostGrid password will not let them in, even the right one."
+               : "Members can use company sign-in, and can still use a password."
            }</p>`
         : '<p style="margin-top:14px"><span class="tag off">not set up</span></p>'
     }
@@ -36,7 +36,7 @@ export function ssoSection(sso) {
       ${field("Client secret", "clientSecret", "password", 'autocomplete="off" placeholder="Paste it again to change it"')}
       ${field("Email domains", "emailDomains", "text", `value="${escapeHtml((c?.emailDomains ?? []).join(", "))}" placeholder="acme.com, acme.co.uk"`)}
       <label class="check"><input type="checkbox" name="enforced" ${c?.enforced ? "checked" : ""} />
-        Require it: refuse CostGrid passwords for those domains</label>
+        Require it: refuse CostGrid passwords for members on those domains</label>
       ${button("Save company sign-in", 'type="submit"')}
       <span class="kpi-sub">We look up the technical details from the issuer URL, so that
         and the client ID are usually all you need from your IT team.</span>

@@ -304,8 +304,14 @@ for everybody in its directory, and it is the same provider for thousands of
 organisations, so a token proves who somebody is and not that they belong here.
 The domain list is what turns the first into the second.
 
-With `enforced` on, password login is refused for addresses in those domains,
-including correct passwords. That is usually the reason a customer bought SSO.
+With `enforced` on, password login is refused for members of that organisation
+whose addresses are in those domains, including correct passwords. It does not
+apply to anyone who is not a member. That is usually the reason a customer
+bought SSO.
+
+A domain can belong to one organisation's connection. Saving a domain another
+organisation already covers is refused, as is a public mailbox provider such
+as gmail.com.
 
 ## Data retention
 

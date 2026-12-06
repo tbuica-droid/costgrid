@@ -148,6 +148,37 @@ describe("single sign-on", () => {
     return { state, status: 200 };
   }
 
+  async function signUpOther(
+    email: string,
+    organisation: string,
+  ): Promise<{ cookie: string; tenantId: string }> {
+    const res = await app.inject({
+      method: "POST",
+      url: "/console/signup",
+      payload: {
+        email,
+        name: "Casey",
+        password: "another-long-password",
+        organisation,
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    return { cookie: cookieFrom(res), tenantId: (res.json() as { tenantId: string }).tenantId };
+  }
+
+  function ssoPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      authorizeUrl: `${ISSUER}/authorize`,
+      tokenUrl: `${ISSUER}/token`,
+      jwksUrl: `${ISSUER}/keys`,
+      emailDomains: ["acme.test"],
+      ...over,
+    };
+  }
+
   beforeEach(async () => {
     db = openDatabase({ path: ":memory:" });
     accounts = new AccountsRepository(db, deriveMasterKey(MASTER_SECRET));
@@ -250,6 +281,69 @@ describe("single sign-on", () => {
       });
       expect(res.statusCode).toBe(400);
       expect(res.json()).toMatchObject({ error: expect.stringContaining("https") });
+    });
+
+    it("refuses a public email provider as a domain", async () => {
+      for (const domain of ["gmail.com", "@Googlemail.com", "gmx.net", "outlook.com", "proton.me"]) {
+        const res = await app.inject({
+          method: "PUT",
+          url: `/console/${tenantId}/sso`,
+          headers: { cookie: ownerCookie },
+          payload: ssoPayload({ emailDomains: [domain] }),
+        });
+        expect(res.statusCode, domain).toBe(400);
+        expect(res.json()).toMatchObject({
+          error: expect.stringContaining("public email provider"),
+        });
+      }
+
+      const kept = await app.inject({
+        method: "GET",
+        url: `/console/${tenantId}/sso`,
+        headers: { cookie: ownerCookie },
+      });
+      expect(
+        (kept.json() as { connection: { emailDomains: string[] } }).connection.emailDomains,
+      ).toEqual(["acme.test"]);
+    });
+
+    it("refuses a domain another organisation's connection already covers", async () => {
+      const other = await signUpOther("owner@victim.test", "Victim Co");
+      const theirs = await app.inject({
+        method: "PUT",
+        url: `/console/${other.tenantId}/sso`,
+        headers: { cookie: other.cookie },
+        payload: ssoPayload({ emailDomains: ["victim.test"] }),
+      });
+      expect(theirs.statusCode).toBe(200);
+
+      const overlap = await app.inject({
+        method: "PUT",
+        url: `/console/${tenantId}/sso`,
+        headers: { cookie: ownerCookie },
+        payload: ssoPayload({ emailDomains: ["acme.test", "victim.test"] }),
+      });
+      expect(overlap.statusCode).toBe(409);
+      expect(overlap.json()).toMatchObject({ error: expect.stringContaining("victim.test") });
+
+      const still = await app.inject({
+        method: "GET",
+        url: `/console/${tenantId}/sso`,
+        headers: { cookie: ownerCookie },
+      });
+      expect(
+        (still.json() as { connection: { emailDomains: string[] } }).connection.emailDomains,
+      ).toEqual(["acme.test"]);
+
+      // Editing their own connection must still be allowed, including keeping
+      // the domain they already cover.
+      const again = await app.inject({
+        method: "PUT",
+        url: `/console/${other.tenantId}/sso`,
+        headers: { cookie: other.cookie },
+        payload: ssoPayload({ emailDomains: ["victim.test"], enforced: true }),
+      });
+      expect(again.statusCode).toBe(200);
     });
 
     it("refuses a connection with no email domain", async () => {
@@ -415,6 +509,19 @@ describe("single sign-on", () => {
       expect(res.body).toContain("invalid_grant");
     });
 
+    it("still signs in somebody who is already a member", async () => {
+      nextIdToken = (nonce) => signJwt(claimsFor(nonce, { email: "owner@acme.test", name: "Owner" }));
+      const { state } = await startSignIn("owner@acme.test");
+      const res = await app.inject({
+        method: "GET",
+        url: `/console/sso/callback?state=${state}&code=c`,
+        headers: { cookie: stateCookie },
+      });
+      expect(res.statusCode).toBe(302);
+      expect(String(res.headers["set-cookie"])).toContain("costgrid_session=");
+      expect(accounts.roleIn(accounts.findUserByEmail("owner@acme.test")!.id, tenantId)).toBe("owner");
+    });
+
     it("sends a code challenge the provider can check", async () => {
       // pendingChallenge is enforced by the fake provider, so reaching a
       // session at all means the verifier matched what was sent.
@@ -472,6 +579,139 @@ describe("single sign-on", () => {
         payload: { email: "someone@elsewhere.test" },
       });
       expect(other.json()).toEqual({ available: false, required: false });
+    });
+  });
+
+  describe("an address that already belongs to someone else", () => {
+    it("does not sign them in or add them to this organisation", async () => {
+      // The address already has an account, in a different organisation. Acme
+      // has listed that domain on its own connection. A verified token for the
+      // address must not become a session here, and must not create a membership.
+      const victim = await signUpOther("ceo@victim.test", "Victim Co");
+      const saved = await app.inject({
+        method: "PUT",
+        url: `/console/${tenantId}/sso`,
+        headers: { cookie: ownerCookie },
+        payload: ssoPayload({ emailDomains: ["acme.test", "victim.test"] }),
+      });
+      expect(saved.statusCode).toBe(200);
+
+      nextIdToken = (nonce) =>
+        signJwt(claimsFor(nonce, { email: "ceo@victim.test", name: "Casey" }));
+      const { state, status } = await startSignIn("ceo@victim.test");
+      expect(status).toBe(200);
+
+      const res = await app.inject({
+        method: "GET",
+        url: `/console/sso/callback?state=${state}&code=c`,
+        headers: { cookie: stateCookie },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(String(res.headers["set-cookie"])).not.toContain("costgrid_session=");
+
+      const user = accounts.findUserByEmail("ceo@victim.test")!;
+      expect(accounts.roleIn(user.id, tenantId)).toBeUndefined();
+      expect(accounts.roleIn(user.id, victim.tenantId)).toBe("owner");
+      expect(accounts.membershipsOf(user.id)).toHaveLength(1);
+    });
+
+    it("does not let enforced single sign-on block their password", async () => {
+      const victim = await signUpOther("ceo@victim.test", "Victim Co");
+      const saved = await app.inject({
+        method: "PUT",
+        url: `/console/${tenantId}/sso`,
+        headers: { cookie: ownerCookie },
+        payload: ssoPayload({
+          emailDomains: ["acme.test", "victim.test"],
+          enforced: true,
+        }),
+      });
+      expect(saved.statusCode).toBe(200);
+
+      const member = await app.inject({
+        method: "POST",
+        url: "/console/login",
+        payload: { email: "owner@acme.test", password: "a-long-enough-password" },
+      });
+      expect(member.statusCode).toBe(403);
+      expect(member.json()).toMatchObject({ sso: true });
+
+      const outsider = await app.inject({
+        method: "POST",
+        url: "/console/login",
+        payload: { email: "ceo@victim.test", password: "another-long-password" },
+      });
+      expect(outsider.statusCode).toBe(200);
+      expect(String(outsider.headers["set-cookie"])).toContain("costgrid_session=");
+
+      const hint = await app.inject({
+        method: "POST",
+        url: "/console/sso/lookup",
+        payload: { email: "ceo@victim.test" },
+      });
+      expect(hint.json()).toEqual({ available: true, required: false });
+
+      const user = accounts.findUserByEmail("ceo@victim.test")!;
+      expect(accounts.roleIn(user.id, tenantId)).toBeUndefined();
+      expect(accounts.roleIn(user.id, victim.tenantId)).toBe("owner");
+    });
+
+    it("does not pick a connection by tenant id when two cover one domain", async () => {
+      const other = await signUpOther("owner@other.test", "Other Co");
+      db.prepare(
+        `INSERT INTO sso_connections (
+           tenant_id, issuer, client_id, encrypted_secret, secret_hint,
+           authorize_url, token_url, jwks_url, email_domains,
+           auto_provision, enforced, enabled, created_at, updated_at)
+         SELECT ?, issuer, client_id, encrypted_secret, secret_hint,
+                authorize_url, token_url, jwks_url, email_domains,
+                auto_provision, enforced, enabled, created_at, updated_at
+         FROM sso_connections WHERE tenant_id = ?`,
+      ).run(other.tenantId, tenantId);
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/console/sso/start",
+        payload: { email: "person@acme.test" },
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.body).not.toContain("redirectTo");
+      expect(res.body).not.toContain(tenantId);
+      expect(res.body).not.toContain(other.tenantId);
+    });
+
+    it("follows the membership when two connections cover one domain", async () => {
+      // A second connection whose tenant id sorts first. Sign-in for a member
+      // of Acme must stay with Acme, rather than whichever row sorts lowest.
+      const lowId = "00000000-0000-4000-8000-000000000001";
+      expect(lowId < tenantId).toBe(true);
+      db.prepare("INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)").run(
+        lowId,
+        "Earlier",
+        Date.now(),
+      );
+      db.prepare(
+        `INSERT INTO sso_connections (
+           tenant_id, issuer, client_id, encrypted_secret, secret_hint,
+           authorize_url, token_url, jwks_url, email_domains,
+           auto_provision, enforced, enabled, created_at, updated_at)
+         SELECT ?, issuer, client_id, encrypted_secret, secret_hint,
+                authorize_url, token_url, jwks_url, email_domains,
+                auto_provision, enforced, enabled, created_at, updated_at
+         FROM sso_connections WHERE tenant_id = ?`,
+      ).run(lowId, tenantId);
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/console/sso/start",
+        payload: { email: "owner@acme.test" },
+      });
+      expect(res.statusCode).toBe(200);
+      const state = new URL((res.json() as { redirectTo: string }).redirectTo).searchParams.get("state");
+      const pending = db
+        .prepare("SELECT tenant_id AS tenantId FROM sso_requests WHERE state = ?")
+        .get(state) as { tenantId: string };
+      expect(pending.tenantId).toBe(tenantId);
     });
   });
 

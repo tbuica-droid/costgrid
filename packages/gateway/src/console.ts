@@ -268,12 +268,11 @@ export function registerConsole(app: FastifyInstance, deps: ConsoleDeps): void {
     const locked = authLimiter.peek(accountKey, AUTH_LIMITS.loginFailuresPerAccount);
     if (!locked.allowed) return tooManyAttempts(reply, locked);
 
-    // An organisation that has turned on single sign-on has decided passwords
-    // are not an acceptable way in, and leaving this path open would make that
-    // decision cosmetic. Checked before the password is verified, so a correct
-    // password is refused just as firmly as a wrong one.
-    const connection = sso.forEmail(email);
-    if (connection?.enforced === true) {
+    // Enforcement belongs to an organisation and applies to its members. A
+    // connection that merely lists a domain does not govern anyone else.
+    // Checked before the password is verified, so a member's correct password
+    // is refused just as firmly as a wrong one.
+    if (sso.blocksPasswordLogin(email)) {
       return reply.code(403).send({
         error: "your organisation requires single sign-on",
         sso: true,
