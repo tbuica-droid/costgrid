@@ -37,12 +37,12 @@ export const CATALOG_PROVENANCE: readonly CatalogProvenance[] = [
   {
     provider: "anthropic",
     source: "https://platform.claude.com/docs/en/about-claude/pricing",
-    verifiedAt: "2026-11-08",
+    verifiedAt: "2026-12-07",
   },
   {
     provider: "openai",
     source: "https://developers.openai.com/api/docs/pricing",
-    verifiedAt: "2026-11-08",
+    verifiedAt: "2026-12-07",
   },
 ];
 
@@ -200,7 +200,23 @@ const OPENAI_LONG_CONTEXT_THRESHOLD = 272_000;
  * `scripts/verify-pricing.mjs` re-checks every row against the live page.
  */
 const ANTHROPIC_CATALOG: Record<string, CatalogEntry> = {
-  // --- Fable / Mythos: above Opus, 0.025x cache reads on the 5.1 generation ---
+  // --- Fable / Mythos: above Opus, 0.025x cache reads on the 5.1 and 5.2 generations ---
+  "claude-fable-5-2": {
+    displayName: "Claude Fable 5.2",
+    tier: "frontier",
+    input: "8.00",
+    output: "40.00",
+    cacheRead: "0.20", // 0.025x, not the standard 0.1x
+    fast: { input: "16.00", output: "80.00" },
+  },
+  "claude-mythos-5-2": {
+    displayName: "Claude Mythos 5.2",
+    tier: "frontier",
+    input: "8.00",
+    output: "40.00",
+    cacheRead: "0.20",
+    fast: { input: "16.00", output: "80.00" },
+  },
   "claude-fable-5-1": {
     displayName: "Claude Fable 5.1",
     tier: "frontier",
@@ -364,6 +380,16 @@ const ANTHROPIC_CATALOG: Record<string, CatalogEntry> = {
 const OPENAI_CATALOG: Record<string, CatalogEntry> = {
   // --- Current generation. These publish a separate cache-write rate and a
   // --- long-context tier; earlier families do neither.
+  "gpt-6.2-astra": {
+    displayName: "GPT-6.2 Astra", tier: "frontier",
+    input: "8.00", output: "40.00", cacheRead: "0.40", cacheWrite: "10.00",
+    long: { input: "16.00", output: "60.00", cacheRead: "0.80", cacheWrite: "20.00" },
+  },
+  "gpt-6.2-sol": {
+    displayName: "GPT-6.2 Sol", tier: "mid",
+    input: "2.00", output: "10.00", cacheRead: "0.10", cacheWrite: "2.50",
+    long: { input: "4.00", output: "15.00", cacheRead: "0.20", cacheWrite: "5.00" },
+  },
   "gpt-6-astra": {
     displayName: "GPT-6 Astra", tier: "frontier",
     input: "10.00", output: "50.00", cacheRead: "1.00", cacheWrite: "12.50",
@@ -391,8 +417,8 @@ const OPENAI_CATALOG: Record<string, CatalogEntry> = {
   },
   "gpt-5.6-sol": {
     displayName: "GPT-5.6 Sol", tier: "frontier",
-    input: "4.00", output: "20.00", cacheRead: "0.40", cacheWrite: "5.00",
-    long: { input: "8.00", output: "30.00", cacheRead: "0.80", cacheWrite: "10.00" },
+    input: "5.00", output: "30.00", cacheRead: "0.50", cacheWrite: "6.25",
+    long: { input: "10.00", output: "45.00", cacheRead: "1.00", cacheWrite: "12.50" },
   },
   "gpt-5.6-terra": {
     displayName: "GPT-5.6 Terra", tier: "mid",
