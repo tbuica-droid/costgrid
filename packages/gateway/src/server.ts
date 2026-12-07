@@ -1719,6 +1719,7 @@ export function createServer(deps: ServerDeps): FastifyInstance {
       identify: (request, allowSession) => identify(request, deps, allowSession),
       resolveUpstream,
       fetchImpl: doFetch,
+      upstreamTimeoutMs: config.upstreamTimeoutMs,
       log: app.log,
     }),
   );

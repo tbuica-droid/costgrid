@@ -292,3 +292,247 @@ describe("deferred jobs at the batch rate", () => {
     expect(res.statusCode).toBe(404);
   });
 });
+
+/**
+ * A fetch that never resolves. The deadline has to win on its own: this
+ * stand-in does not look at the abort signal.
+ */
+const neverReplies = () => new Promise<Response>(() => {});
+
+describe("a provider that stops answering", () => {
+  let db: ReturnType<typeof openDatabase>;
+  let repository: CostGridRepository;
+  let app: FastifyInstance;
+  let apiKey: string;
+  let calls: string[];
+  let nextBatch: number;
+  let ended: boolean;
+  let hang: "none" | "anthropic-submit" | "openai-batch" | "status" | "results" | "first-status" | "status-gate";
+  /** Resolves the status read the overlap test is holding open. */
+  let releaseStatus: (() => void) | undefined;
+  let statusGate: Promise<void>;
+  let markStatusEntered: (() => void) | undefined;
+
+  const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    calls.push(`${method} ${url.pathname}`);
+    const statusPath = method === "GET" && /^\/v1\/messages\/batches\/msgbatch_\d+$/.test(url.pathname);
+
+    if (hang === "anthropic-submit" && method === "POST" && url.pathname === "/v1/messages/batches") return neverReplies();
+    if (hang === "openai-batch" && method === "POST" && url.pathname === "/v1/batches") return neverReplies();
+    if (hang === "status" && statusPath) return neverReplies();
+    if (hang === "first-status" && method === "GET" && url.pathname === "/v1/messages/batches/msgbatch_1") return neverReplies();
+    if (hang === "results" && url.pathname.endsWith("/results")) return neverReplies();
+    if (hang === "status-gate" && statusPath) {
+      markStatusEntered?.();
+      await statusGate;
+    }
+
+    if (url.pathname === "/v1/messages/batches" && method === "POST") {
+      nextBatch += 1;
+      return json({ id: `msgbatch_${nextBatch}`, processing_status: "in_progress", request_counts: { processing: 1 } });
+    }
+    if (statusPath) {
+      const id = url.pathname.split("/").pop();
+      return json(
+        ended
+          ? {
+              id,
+              processing_status: "ended",
+              request_counts: { succeeded: 1, errored: 0 },
+              ended_at: "2026-11-04T10:00:00Z",
+              results_url: `https://api.anthropic.com/v1/messages/batches/${id}/results`,
+            }
+          : { id, processing_status: "in_progress", request_counts: { processing: 1 } },
+      );
+    }
+    if (url.pathname.endsWith("/results")) {
+      return new Response(
+        JSON.stringify({
+          custom_id: "a",
+          result: {
+            type: "succeeded",
+            message: {
+              model: "claude-sonnet-4-6",
+              stop_reason: "end_turn",
+              usage: { input_tokens: 10, output_tokens: 1 },
+              content: [],
+            },
+          },
+        }) + "\n",
+      );
+    }
+
+    if (url.pathname === "/v1/files" && method === "POST") return json({ id: "file-in" });
+    if (url.pathname === "/v1/batches" && method === "POST") {
+      return json({ id: "batch_1", status: "validating", request_counts: { total: 1 } });
+    }
+    return json({ error: "not stubbed" }, 404);
+  }) as unknown as typeof fetch;
+
+  function start(timeoutMs: number): void {
+    app = createServer({
+      config: { ...CONFIG, upstreamTimeoutMs: timeoutMs },
+      db,
+      repository,
+      analytics: new Analytics(db),
+      imports: new ImportsRepository(db),
+      fetchImpl,
+    });
+  }
+
+  beforeEach(() => {
+    db = openDatabase({ path: ":memory:" });
+    repository = new CostGridRepository(db);
+    repository.createTenant("Acme", "t1");
+    apiKey = repository.createApiKey("t1", "svc").plaintext;
+    calls = [];
+    nextBatch = 0;
+    ended = false;
+    hang = "none";
+    releaseStatus = undefined;
+    statusGate = Promise.resolve();
+    markStatusEntered = undefined;
+    start(100);
+  });
+
+  afterEach(async () => {
+    releaseStatus?.();
+    await app.close();
+    db.close();
+  });
+
+  const headers = () => ({ "x-costgrid-key": apiKey, "x-costgrid-agent": "nightly" });
+  const submit = (payload: unknown) => app.inject({ method: "POST", url: "/v1/costgrid/deferred", headers: headers(), payload });
+  const one = (customId: string) => ({
+    provider: "anthropic",
+    requests: [{ custom_id: customId, params: { model: "claude-sonnet-4-6", max_tokens: 10, messages: [] } }],
+  });
+
+  it("does not send a batch again when the submit times out", async () => {
+    hang = "anthropic-submit";
+    const started = Date.now();
+    const res = await submit(one("a"));
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(res.statusCode).toBe(504);
+    expect(res.json()).toEqual({
+      error:
+        "the provider did not answer in time. The batch was not submitted again, because the provider may already have created it.",
+    });
+    expect(calls).toEqual(["POST /v1/messages/batches"]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM deferred_batches").get()).toEqual({ n: 0 });
+  });
+
+  it("does not send an OpenAI batch again when creating it times out", async () => {
+    hang = "openai-batch";
+    const res = await submit({
+      provider: "openai",
+      requests: [{ custom_id: "q1", params: { model: "gpt-4o", messages: [{ role: "user", content: "x" }] } }],
+    });
+    expect(res.statusCode).toBe(504);
+    expect((res.json() as { error: string }).error).toContain("not submitted again");
+    expect(calls).toEqual(["POST /v1/files", "POST /v1/batches"]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM deferred_batches").get()).toEqual({ n: 0 });
+  });
+
+  it("gives up on a status read and checks the batch again on the next sweep", async () => {
+    const { id } = (await submit(one("a"))).json() as { id: string };
+    db.prepare("UPDATE deferred_batches SET checked_at = ? WHERE id = ?").run(Date.now() - 120_000, id);
+    hang = "status";
+    const before = calls.length;
+    const started = Date.now();
+    const res = await app.inject({ method: "GET", url: `/v1/costgrid/deferred/${id}`, headers: headers() });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: "in_progress", stale: true });
+    expect(calls.slice(before)).toEqual(["GET /v1/messages/batches/msgbatch_1"]);
+
+    hang = "none";
+    ended = true;
+    await deferredOf(app)!.sweep(Date.now() + 120_000);
+    const batch = new DeferredBatches(db).get("t1", id)!;
+    expect(batch.status).toBe("ended");
+    expect(batch.meteredAt).not.toBeNull();
+  });
+
+  it("gives up on a results read and prices the batch on the next sweep", async () => {
+    ended = true;
+    const { id } = (await submit(one("a"))).json() as { id: string };
+    hang = "results";
+    const before = calls.length;
+    await deferredOf(app)!.sweep(Date.now() + 120_000);
+    expect(calls.slice(before).filter((call) => call.endsWith("/results"))).toEqual([
+      "GET /v1/messages/batches/msgbatch_1/results",
+    ]);
+    expect(new DeferredBatches(db).get("t1", id)!.meteredAt).toBeNull();
+
+    const read = await app.inject({
+      method: "GET",
+      url: `/v1/costgrid/deferred/${id}/results`,
+      headers: headers(),
+    });
+    expect(read.statusCode).toBe(504);
+    expect(read.json()).toEqual({ error: "the provider did not answer in time" });
+    expect(calls.filter((call) => call.endsWith("/results"))).toHaveLength(2);
+
+    hang = "none";
+    await deferredOf(app)!.sweep(Date.now() + 240_000);
+    expect(new DeferredBatches(db).get("t1", id)!.meteredAt).not.toBeNull();
+  });
+
+  it("moves on to the batches behind one whose provider stalls", async () => {
+    const first = ((await submit(one("a"))).json() as { id: string }).id;
+    const second = ((await submit(one("b"))).json() as { id: string }).id;
+    hang = "first-status";
+    ended = true;
+    const started = Date.now();
+    await deferredOf(app)!.sweep(Date.now() + 120_000);
+    expect(Date.now() - started).toBeLessThan(2_000);
+
+    const batches = new DeferredBatches(db);
+    expect(batches.get("t1", first)).toMatchObject({ status: "in_progress", meteredAt: null });
+    expect(batches.get("t1", second)!.status).toBe("ended");
+    expect(batches.get("t1", second)!.meteredAt).not.toBeNull();
+    expect(calls.filter((call) => call === "GET /v1/messages/batches/msgbatch_1")).toEqual([
+      "GET /v1/messages/batches/msgbatch_1",
+    ]);
+
+    hang = "none";
+    await deferredOf(app)!.sweep(Date.now() + 240_000);
+    expect(batches.get("t1", first)!.status).toBe("ended");
+    expect(batches.get("t1", first)!.meteredAt).not.toBeNull();
+  });
+
+  it("does not run a second sweep while the first is still in progress", async () => {
+    await app.close();
+    start(15_000);
+    const { id } = (await submit(one("a"))).json() as { id: string };
+
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    statusGate = new Promise<void>((resolve) => (release = resolve));
+    releaseStatus = release;
+    markStatusEntered = entered;
+    hang = "status-gate";
+
+    const first = deferredOf(app)!.sweep(Date.now() + 120_000);
+    await inside;
+    let secondDone = false;
+    const second = deferredOf(app)!.sweep(Date.now() + 120_000).then(() => {
+      secondDone = true;
+    });
+    await Promise.race([second, new Promise((resolve) => setTimeout(resolve, 200))]);
+    expect(secondDone).toBe(true);
+    const statusCalls = () => calls.filter((call) => /^GET \/v1\/messages\/batches\/msgbatch_\d+$/.test(call));
+    expect(statusCalls()).toEqual(["GET /v1/messages/batches/msgbatch_1"]);
+
+    ended = true;
+    release();
+    await first;
+    await second;
+    expect(statusCalls()).toHaveLength(1);
+    expect(new DeferredBatches(db).get("t1", id)!.status).toBe("ended");
+  });
+});
