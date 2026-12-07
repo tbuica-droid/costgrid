@@ -216,7 +216,8 @@ export async function startGateway(
   timers.push(reviewing);
 
   // Every five minutes: ask the providers about unfinished batches and price
-  // the finished ones at the batch rate.
+  // the finished ones at the batch rate. A sweep still running from the last
+  // tick is skipped, so a provider that is not answering cannot stack these.
   const batching = setInterval(() => {
     deferredOf(app)
       ?.sweep()

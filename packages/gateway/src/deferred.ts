@@ -36,7 +36,9 @@ import { ADAPTERS, type ProviderAdapter } from "./providers/index.js";
  *
  * Batch is asynchronous, so it cannot ride the proxy path: a caller marks the
  * work as deferrable by sending it here, gets an id back at once, and collects
- * the results later. The synchronous proxy is untouched.
+ * the results later. The synchronous proxy is untouched. Each call to a
+ * provider gives up after the same deadline as a proxied request, and only
+ * one sweep runs at a time.
  *
  *   POST /v1/costgrid/deferred              { provider, requests: [{ custom_id, params }] }
  *   GET  /v1/costgrid/deferred              this agent's batches, newest first
@@ -81,6 +83,11 @@ export interface DeferredDeps {
   readonly identify: (request: FastifyRequest, allowSession: boolean) => Caller | undefined;
   readonly resolveUpstream: (adapter: ProviderAdapter, tenantId: string) => Credential | undefined;
   readonly fetchImpl: typeof fetch;
+  /**
+   * How long one call to a provider may take. The gateway passes
+   * `upstreamTimeoutMs`, the deadline already used for a proxied call.
+   */
+  readonly upstreamTimeoutMs: number;
   readonly log: { warn(obj: unknown, msg: string): void };
 }
 
@@ -125,12 +132,70 @@ async function* lines(body: ReadableStream<Uint8Array> | null): AsyncGenerator<s
   if (buffered.trim() !== "") yield buffered.trim();
 }
 
+/** What the caller is told when a submit is given up on. It is not sent again. */
+const SUBMIT_GAVE_UP =
+  "the provider did not answer in time. The batch was not submitted again, because the provider may already have created it.";
+
+class BatchDeadlineError extends Error {
+  constructor() {
+    super("the provider did not answer in time");
+    this.name = "BatchDeadlineError";
+  }
+}
+
+/**
+ * Bound one provider call the way a proxied call is bounded.
+ *
+ * The signal is `AbortSignal.timeout`, the same deadline a chat request gets.
+ * The race is there because that signal only helps when fetch settles after
+ * it fires. A lookup that never returns, or a fetch that ignores the abort,
+ * would otherwise keep the caller waiting. Nothing here calls fetch again:
+ * a submit that loses the race must not be sent a second time, since the
+ * provider may already have created the batch.
+ */
+function fetchWithDeadline(doFetch: typeof fetch, timeoutMs: number): typeof fetch {
+  return (async (input, init) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const outer = init?.signal;
+    const signal = outer == null ? deadline : AbortSignal.any([outer, deadline]);
+    let request: Promise<Response>;
+    try {
+      request = Promise.resolve(doFetch(input, { ...init, signal }));
+    } catch (error) {
+      request = Promise.reject(error);
+    }
+    let settled = false;
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      deadline.addEventListener(
+        "abort",
+        () => {
+          if (!settled) reject(new BatchDeadlineError());
+        },
+        { once: true },
+      );
+    });
+    try {
+      const response = await Promise.race([request, timedOut]);
+      settled = true;
+      return response;
+    } catch (error) {
+      settled = true;
+      // The fetch may reject after the deadline has already won the race.
+      void request.catch(() => undefined);
+      if (error instanceof BatchDeadlineError) throw error;
+      if (deadline.aborted) throw new BatchDeadlineError();
+      throw error;
+    }
+  }) as typeof fetch;
+}
+
 export function registerDeferred(app: FastifyInstance, deps: DeferredDeps): DeferredJobs {
   const { db, repository, resolveUpstream, log } = deps;
   const batches = new DeferredBatches(db);
+  const fetchImpl = fetchWithDeadline(deps.fetchImpl, deps.upstreamTimeoutMs);
   const clients: Record<string, BatchClient> = {
-    anthropic: anthropicBatchClient(deps.fetchImpl),
-    openai: openAiBatchClient(deps.fetchImpl),
+    anthropic: anthropicBatchClient(fetchImpl),
+    openai: openAiBatchClient(fetchImpl),
   };
   const adapterFor = (id: string) => ADAPTERS.find((a) => a.id === id);
 
@@ -244,14 +309,24 @@ export function registerDeferred(app: FastifyInstance, deps: DeferredDeps): Defe
     }
   }
 
+  // One sweep at a time. The five-minute tick calls this again while a slow
+  // provider is still being waited on; starting another would stack behind it.
+  let sweeping = false;
+
   async function sweep(now = Date.now()): Promise<void> {
-    for (const batch of batches.pending()) {
-      try {
-        const current = await refresh(batch, now);
-        if (FINISHED_STATUSES.has(current.status)) await meter(current, now);
-      } catch (error) {
-        log.warn({ err: error, batch: batch.id }, "checking a batch failed; it will be tried again");
+    if (sweeping) return;
+    sweeping = true;
+    try {
+      for (const batch of batches.pending()) {
+        try {
+          const current = await refresh(batch, now);
+          if (FINISHED_STATUSES.has(current.status)) await meter(current, now);
+        } catch (error) {
+          log.warn({ err: error, batch: batch.id }, "checking a batch failed; it will be tried again");
+        }
       }
+    } finally {
+      sweeping = false;
     }
   }
 
@@ -338,6 +413,11 @@ export function registerDeferred(app: FastifyInstance, deps: DeferredDeps): Defe
     try {
       submitted = await clients[provider]!.submit(accepted, cred);
     } catch (error) {
+      // A timed-out submit is not retried. The provider may already have the
+      // batch, and sending it again would open a second one.
+      if (error instanceof BatchDeadlineError) {
+        return reply.code(504).send({ error: SUBMIT_GAVE_UP });
+      }
       const status = error instanceof BatchApiError && error.status < 500 ? 400 : 502;
       return reply.code(status).send({ error: error instanceof Error ? error.message : "the provider refused the batch" });
     }
@@ -400,7 +480,8 @@ export function registerDeferred(app: FastifyInstance, deps: DeferredDeps): Defe
       reply.header("content-type", "application/x-ndjson");
       return reply.send(Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream));
     } catch (error) {
-      return reply.code(502).send({ error: error instanceof Error ? error.message : "could not read results" });
+      const status = error instanceof BatchDeadlineError ? 504 : 502;
+      return reply.code(status).send({ error: error instanceof Error ? error.message : "could not read results" });
     }
   });
 
