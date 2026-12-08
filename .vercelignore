@@ -24,6 +24,8 @@ test
 # Repository files that are not part of the site. Nothing here is secret, but
 # with the code repository private they should not be reachable by address.
 README.md
+# The product licence stays in the repository. It is not a page of the site.
+LICENSE
 design-system
 supabase
 # Not part of the site. The archive homepage is the only thing that links

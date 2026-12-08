@@ -163,7 +163,13 @@ export async function ask(
   };
   if (config.wire === "anthropic") headers["anthropic-version"] = "2023-06-01";
 
-  const response = await fetchImpl(url, { method: "POST", headers, body: bytes });
+  const response = await fetchImpl(url, {
+    method: "POST",
+    headers,
+    body: bytes,
+    // A question that never comes back should not hold the terminal open.
+    signal: AbortSignal.timeout(120_000),
+  });
   const text = await response.text();
 
   if (!response.ok) {

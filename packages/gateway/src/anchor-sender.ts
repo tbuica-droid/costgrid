@@ -37,6 +37,8 @@ const MAX_BACKLOG_PER_RUN = 25;
 export class AnchorSender {
   readonly #anchors: Anchors;
   readonly #options: AnchorSenderOptions;
+  /** A run still delivering is left to finish. A second one would resend the same anchors. */
+  #running = false;
 
   constructor(anchors: Anchors, options: AnchorSenderOptions) {
     this.#anchors = anchors;
@@ -51,6 +53,16 @@ export class AnchorSender {
    * stream has no hole in it once delivery catches up.
    */
   async run(now = Date.now()): Promise<{ created: number; delivered: number; failed: number }> {
+    if (this.#running) return { created: 0, delivered: 0, failed: 0 };
+    this.#running = true;
+    try {
+      return await this.#run(now);
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  async #run(now: number): Promise<{ created: number; delivered: number; failed: number }> {
     const { log } = this.#options;
     let created = 0;
     let delivered = 0;

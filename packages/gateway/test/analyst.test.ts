@@ -10,11 +10,12 @@ const BRIEFING = [
 ].join("\n");
 
 function stub(reply: unknown, status = 200) {
-  const seen: { url?: string; body?: string; headers?: Record<string, string> } = {};
+  const seen: { url?: string; body?: string; headers?: Record<string, string>; signal?: AbortSignal } = {};
   const impl = (async (url: unknown, init?: RequestInit) => {
     seen.url = String(url);
     seen.body = String(init?.body);
     seen.headers = init?.headers as Record<string, string>;
+    seen.signal = init?.signal ?? undefined;
     return new Response(typeof reply === "string" ? reply : JSON.stringify(reply), {
       status,
       headers: { "content-type": "application/json" },
@@ -35,8 +36,9 @@ const CONFIG: AnalystConfig = {
 
 describe("the analyst", () => {
   it("answers from the briefing and reports the model", async () => {
-    const { impl } = stub(openai("Most of it is doc-summariser, at $56.00."));
+    const { impl, seen } = stub(openai("Most of it is doc-summariser, at $56.00."));
     const answer = await ask(CONFIG, BRIEFING, "where is the money going", impl);
+    expect(seen.signal).toBeInstanceOf(AbortSignal);
 
     expect(answer.text).toContain("doc-summariser");
     expect(answer.model).toBe("grok-test");

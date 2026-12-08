@@ -285,8 +285,10 @@ describe("Vertex", () => {
 
     it("signs a JWT and exchanges it for a token", async () => {
       let assertion: string | undefined;
+      let signal: AbortSignal | undefined;
       const fakeFetch = (async (_url: unknown, init?: RequestInit) => {
         assertion = new URLSearchParams(String(init?.body)).get("assertion") ?? undefined;
+        signal = init?.signal ?? undefined;
         return new Response(JSON.stringify({ access_token: "ya29.test", expires_in: 3600 }), {
           status: 200,
         });
@@ -304,6 +306,7 @@ describe("Vertex", () => {
         iss: KEY.client_email,
         scope: "https://www.googleapis.com/auth/cloud-platform",
       });
+      expect(signal).toBeInstanceOf(AbortSignal);
     });
 
     it("caches the token rather than paying a round trip per call", async () => {

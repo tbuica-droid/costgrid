@@ -78,6 +78,29 @@ describe("sending anchors", () => {
     expect(anchors.undelivered("t1")).toHaveLength(0);
   });
 
+  it("does not start another run while one is still delivering", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slow = new AnchorSender(anchors, {
+      url: "https://siem.example.test/costgrid",
+      privateKey: keys.privateKey,
+      fetchImpl: (async () => {
+        await gate;
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch,
+      log,
+    });
+
+    const first = slow.run();
+    expect(await slow.run()).toEqual({ created: 0, delivered: 0, failed: 0 });
+    expect(anchors.undelivered("t1")).toHaveLength(1);
+    release();
+    await first;
+    expect(anchors.undelivered("t1")).toHaveLength(0);
+  });
+
   it("anchors even when the audit log has not moved", async () => {
     await sender().run();
     await sender().run();
