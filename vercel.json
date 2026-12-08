@@ -17,6 +17,7 @@
     { "source": "/api/package.json", "destination": "/", "permanent": false },
     { "source": "/api/package-lock.json", "destination": "/", "permanent": false },
     { "source": "/api/_lib/:path*", "destination": "/", "permanent": false },
+    { "source": "/api/:path*.mjs", "destination": "/", "permanent": false },
     { "source": "/scripts/vercel-install.sh", "destination": "/", "permanent": false },
     { "source": "/package.json", "destination": "/", "permanent": false },
     { "source": "/package-lock.json", "destination": "/", "permanent": false }
