@@ -38,6 +38,9 @@ const WORSE: ReadonlySet<QuickWinMeasurement["verdict"]> = new Set([
   "fewer-jobs-finished",
 ]);
 
+/** The five-minute tick must not start a second review while the last one is still reading. */
+let reviewing = false;
+
 function why(m: QuickWinMeasurement): string {
   if (m.verdict === "more-errors") {
     const pctOf = (r: number | null) => Math.round((r ?? 0) * 100);
@@ -77,6 +80,20 @@ export async function reviewQuickWins(
   deps: QuickWinReviewDeps,
   now = Date.now(),
   opts: { errorsOnly?: boolean } = {},
+): Promise<string[]> {
+  if (reviewing) return [];
+  reviewing = true;
+  try {
+    return await reviewOnce(deps, now, opts);
+  } finally {
+    reviewing = false;
+  }
+}
+
+async function reviewOnce(
+  deps: QuickWinReviewDeps,
+  now: number,
+  opts: { errorsOnly?: boolean },
 ): Promise<string[]> {
   const { db, audit, alerter, reads } = deps;
   const repository = new CostGridRepository(db);

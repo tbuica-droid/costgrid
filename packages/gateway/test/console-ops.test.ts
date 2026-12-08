@@ -63,7 +63,7 @@ describe("console operations", () => {
   let accounts: AccountsRepository;
   let repository: CostGridRepository;
   let app: FastifyInstance;
-  let upstream: { url: string; headers: Record<string, string> }[];
+  let upstream: { url: string; headers: Record<string, string>; signal?: AbortSignal }[];
   let tenantId: string;
   let cookie: string;
   let userId: string;
@@ -80,7 +80,7 @@ describe("console operations", () => {
       imports: new ImportsRepository(db),
       fetchImpl: (async (url: unknown, init?: RequestInit) => {
         const headers = { ...((init?.headers ?? {}) as Record<string, string>) };
-        upstream.push({ url: String(url), headers });
+        upstream.push({ url: String(url), headers, ...(init?.signal ? { signal: init.signal } : {}) });
         const body = String(url).includes("openai") ? COMPLETION : MESSAGE;
         return new Response(JSON.stringify(body), {
           status: 200,
@@ -321,6 +321,7 @@ describe("console operations", () => {
     // The stored key, decrypted for this one call and sent nowhere else.
     expect(upstream).toHaveLength(1);
     expect(upstream[0]!.headers["x-api-key"]).toBe("sk-ant-stored");
+    expect(upstream[0]!.signal).toBeInstanceOf(AbortSignal);
     expect(actions()).toContain("preflight.ran");
   });
 

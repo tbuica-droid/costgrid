@@ -62,6 +62,8 @@ const base64url = (value: string | Buffer): string =>
  */
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 const REFRESH_MARGIN_MS = 60_000;
+/** A token exchange that does not answer is abandoned rather than held open. */
+const TOKEN_TIMEOUT_MS = 15_000;
 
 export async function accessTokenFor(
   credential: string,
@@ -95,6 +97,7 @@ export async function accessTokenFor(
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
       assertion: `${signingInput}.${signature}`,
     }).toString(),
+    signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
   });
 
   const text = await response.text();

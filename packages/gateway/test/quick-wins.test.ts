@@ -219,6 +219,19 @@ describe("quick wins", () => {
     expect(await reviewQuickWins({ db, audit: new AuditLog(db) })).toEqual([]);
   });
 
+  it("does not start a second review while the first is still reading", async () => {
+    rule({ kind: "lower-reasoning", effort: "low" });
+    let release: (rows: never[]) => void = () => {};
+    const gate = new Promise<never[]>((resolve) => {
+      release = resolve;
+    });
+    const reads = { run: () => gate } as unknown as NonNullable<Parameters<typeof reviewQuickWins>[0]["reads"]>;
+    const first = reviewQuickWins({ db, audit: new AuditLog(db), reads });
+    expect(await reviewQuickWins({ db, audit: new AuditLog(db), reads })).toEqual([]);
+    release([]);
+    expect(await first).toEqual([]);
+  });
+
   it("switches a rule back within minutes when the calls it changes start failing", async () => {
     const liveSince = Date.now() - 2 * DAY;
     const id = rule({ kind: "lower-reasoning", effort: "low" }, "warn", liveSince);

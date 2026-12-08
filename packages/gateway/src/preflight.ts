@@ -44,6 +44,9 @@ export function defaultPreflightModel(provider: string): string | undefined {
   return DEFAULT_MODELS[provider];
 }
 
+/** One probe. Longer than a token exchange, shorter than a call a person is waiting on. */
+const PREFLIGHT_TIMEOUT_MS = 30_000;
+
 export interface PreflightOptions {
   readonly provider: string;
   readonly credential: string;
@@ -134,7 +137,12 @@ export async function preflight(options: PreflightOptions): Promise<PreflightRes
   let response: Response;
   let text: string;
   try {
-    response = await doFetch(url, { method: "POST", headers, body: bytes });
+    response = await doFetch(url, {
+      method: "POST",
+      headers,
+      body: bytes,
+      signal: AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS),
+    });
     text = await response.text();
   } catch (error) {
     steps.push({
