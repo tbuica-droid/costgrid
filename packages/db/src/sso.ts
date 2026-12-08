@@ -200,6 +200,15 @@ export type SsoSignInTarget =
   | { readonly kind: "ambiguous" }
   | { readonly kind: "connection"; readonly connection: SsoConnection };
 
+/**
+ * `_` and `%` are wildcards in LIKE. An address is matched as itself, so a
+ * character in it cannot stand in for a character of another organisation's
+ * domain.
+ */
+function likeLiteral(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 function normaliseDomains(domains: readonly string[]): string {
   const cleaned = domains
     .map((d) => d.trim().toLowerCase().replace(/^@/, ""))
@@ -314,13 +323,14 @@ export class SsoRepository {
 
   /** Domains in `domains` that some other connection already lists. */
   #domainsCoveredElsewhere(tenantId: string, domains: readonly string[]): string[] {
-    const query = this.#db.prepare(
-      `SELECT 1 FROM sso_connections
+    const query = this.#db
+      .prepare(
+        `SELECT 1 FROM sso_connections
        WHERE tenant_id != ?
-         AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%')
+         AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%') ESCAPE '\\'
        LIMIT 1`,
-    );
-    return domains.filter((domain) => query.get(tenantId, domain) !== undefined);
+      );
+    return domains.filter((domain) => query.get(tenantId, likeLiteral(domain)) !== undefined);
   }
 
   delete(tenantId: string): void {
@@ -349,9 +359,9 @@ export class SsoRepository {
       .prepare(
         `${SELECT_CONNECTION}
          WHERE enabled = 1
-           AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%')`,
+           AND (',' || email_domains || ',') LIKE ('%,' || ? || ',%') ESCAPE '\\'`,
       )
-      .all(domain) as ConnectionRow[];
+      .all(likeLiteral(domain)) as ConnectionRow[];
     return rows.map(toConnection);
   }
 
@@ -404,10 +414,10 @@ export class SsoRepository {
          WHERE u.email = ?
            AND c.enabled = 1
            AND c.enforced = 1
-           AND (',' || c.email_domains || ',') LIKE ('%,' || ? || ',%')
+           AND (',' || c.email_domains || ',') LIKE ('%,' || ? || ',%') ESCAPE '\\'
          LIMIT 1`,
       )
-      .get(email.trim().toLowerCase(), domain);
+      .get(email.trim().toLowerCase(), likeLiteral(domain));
     return row !== undefined;
   }
 
