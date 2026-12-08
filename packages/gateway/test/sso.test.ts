@@ -346,6 +346,26 @@ describe("single sign-on", () => {
       expect(again.statusCode).toBe(200);
     });
 
+    it("does not treat a wildcard in an address as another organisation's domain", async () => {
+      for (const email of ["person@acme_test", "person@%"]) {
+        const started = await app.inject({
+          method: "POST",
+          url: "/console/sso/start",
+          payload: { email },
+        });
+        expect(started.statusCode, email).toBe(404);
+        const lookup = await app.inject({
+          method: "POST",
+          url: "/console/sso/lookup",
+          payload: { email },
+        });
+        expect(lookup.json(), email).toEqual({ available: false, required: false });
+      }
+
+      const real = await startSignIn("person@acme.test");
+      expect(real.status).toBe(200);
+    });
+
     it("refuses a connection with no email domain", async () => {
       const res = await app.inject({
         method: "PUT",
