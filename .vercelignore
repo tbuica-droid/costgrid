@@ -1,12 +1,17 @@
-# The repo is a product and a website in one tree. Only the website should be
-# published to the marketing domain — the source stays on GitHub, where people
-# expect to read it, rather than being served from costgrid.org.
+# The repo is a product and a website in one tree. scripts/publish-site.mjs
+# copies an allowlist into site-dist, and vercel.json serves only that
+# directory. This file still keeps the product off the build machine: the
+# billing functions need api/ and site/stripe, and nothing else here does.
 node_modules
 packages
-# The product scripts stay off the site. The install helper is the exception:
-# vercel.json can only point at it, because installCommand is capped at 256 characters.
+# The product scripts stay off the site. The install helper and the publish
+# script are the exceptions: vercel.json points at them, and the install
+# command is capped at 256 characters. Neither file is copied into site-dist.
 scripts/**
 !scripts/vercel-install.sh
+!scripts/publish-site.mjs
+# Build output. The build writes this on Vercel; a local copy is not uploaded.
+site-dist
 docs
 Dockerfile
 .dockerignore
@@ -36,6 +41,8 @@ supabase
 costgrid-ui.css
 topology.js
 CostGrid_Token_Cost_Model.xlsx
+# The marketing pages use Plus Jakarta Sans. These Manrope files belong to
+# the product UI. The demo ships its own copies under demo/fonts.
 fonts/manrope-latin-400-normal.woff2
 fonts/manrope-latin-500-normal.woff2
 fonts/manrope-latin-600-normal.woff2
