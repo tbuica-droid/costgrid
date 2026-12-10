@@ -1,12 +1,12 @@
 {
   "name": "@costgrid/gateway",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
   "dependencies": {
-    "@costgrid/core": "3.0.1",
-    "@costgrid/db": "3.0.1",
+    "@costgrid/core": "3.0.2",
+    "@costgrid/db": "3.0.2",
     "fastify": "^5.2.0"
   }
 }
