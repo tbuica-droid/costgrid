@@ -356,9 +356,16 @@ describe("gating a tool the model asked for but was never given", () => {
 
     expect(response.statusCode).toBe(403);
     const body = JSON.parse(response.body);
-    expect(body.error.type).toBe("costgrid_tool_blocked");
-    // The arguments never reach the caller, so there is nothing to execute.
-    expect(response.body).not.toContain("420");
+    // The body is only this error. A policy id is a random UUID, so a search
+    // of the raw text for a short number is not a stable check.
+    expect(body).toEqual({
+      type: "error",
+      error: {
+        type: "costgrid_tool_blocked",
+        message: expect.stringContaining("the response was withheld"),
+        policy_id: expect.any(String),
+      },
+    });
   });
 
   it("tells the caller the call was billed, because it was", async () => {
@@ -423,7 +430,7 @@ describe("gating a tool the model asked for but was never given", () => {
     // The name is already out — it arrives in the same chunk we cut on. The
     // arguments are not, and that is the difference that matters: a tool call
     // with no input is not executable.
-    expect(response.body).not.toContain("420");
+    expect(response.body).not.toContain("amount_usd");
     expect(response.body).not.toContain("input_json_delta");
     expect(response.body).toContain("costgrid_tool_blocked");
     expect(response.body).toContain("no refunds");
