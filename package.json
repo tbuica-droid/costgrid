@@ -10,7 +10,8 @@
     "node": ">=22"
   },
   "overrides": {
-    "tar": "^8.1.10"
+    "tar": "^8.1.10",
+    "node-gyp": "^13.2.0"
   },
   "scripts": {
     "prebuild": "node scripts/prebuild.mjs",
