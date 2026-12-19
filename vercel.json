@@ -1,8 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "echo 'static site - nothing to build'",
+  "buildCommand": "node scripts/publish-site.mjs",
   "installCommand": "sh scripts/vercel-install.sh",
-  "outputDirectory": ".",
+  "outputDirectory": "site-dist",
   "redirects": [
     { "source": "/", "has": [{ "type": "host", "value": "costgrid.dev" }], "destination": "https://costgrid.org/", "permanent": true },
     { "source": "/", "has": [{ "type": "host", "value": "www.costgrid.dev" }], "destination": "https://costgrid.org/", "permanent": true },

@@ -8,6 +8,7 @@ AGENTS.md
 # build output
 node_modules/
 dist/
+site-dist/
 *.tsbuildinfo
 packages/desktop/release/
 
