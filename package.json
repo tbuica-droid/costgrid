@@ -9,6 +9,9 @@
   "engines": {
     "node": ">=22"
   },
+  "overrides": {
+    "tar": "^8.1.10"
+  },
   "scripts": {
     "prebuild": "node scripts/prebuild.mjs",
     "build": "tsc --build",
